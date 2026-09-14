@@ -19,7 +19,7 @@ from amplifier_core import ModuleCoordinator
 
 logger = logging.getLogger(__name__)
 
-# Placement of the static block (system-reminder redesign, W2):
+# Placement of the legacy static block (system-reminder redesign, W2):
 #   "prefix"  (default) -- wraps the context module's system-prompt factory
 #       (the surface amplifier-foundation _prepared.py registers via
 #       context.set_system_prompt_factory; context-simple calls it on EVERY
@@ -140,7 +140,7 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
     hook = StatusContextHook(coordinator, config)
     hook.register(coordinator.hooks)
     logger.info("Mounted hooks-status-context")
-    return
+    return hook.cleanup
 
 
 class StatusContextHook:
@@ -236,28 +236,91 @@ class StatusContextHook:
         # object.
         self._prefix_verified_factory: Any = None
 
-        # --- Per-session snapshot cache ---
-        # Everything cached here (working dir, platform, OS, git-repo detection, and
-        # the entire git status/branch/log block) is invariant for the lifetime of a
-        # session: this hook instance is created fresh per mount() (see amplifier-core's
-        # module lifecycle contract -- one mount() per session, including forked child
-        # sessions), so caching on `self` is exactly session-scoped. Computing these
-        # once instead of on every provider:request also matches the git block's own
-        # documented promise to the agent ("a snapshot in time ... will not update
-        # during the conversation") -- previously the code silently violated that
-        # promise by re-running `git status`/`git log` on every single turn.
+        # --- Per-session cache for stable state and the legacy git route ---
+        # Hook instances are session-scoped. Stable working-directory/platform/session
+        # facts are therefore cached here. The separate git cache remains exclusively
+        # for legacy prefix/inject behavior, which promises a start-of-session snapshot;
+        # v1 renders git afresh in _refresh_v1_render_state instead.
         self._cached_static_env: dict[str, Any] | None = None
         self._git_details_computed = False
         self._cached_git_details: str | None = None
 
+        # V1 instruction-assembly state. The assembly invokes the registered
+        # snapshot callback from its own worker loop, so it must only read
+        # already-rendered immutable strings. All measurements and git I/O
+        # stay in on_provider_request on the host event loop.
+        self._instruction_lease: Any = None
+        self._v1_stable_rendered: str | None = None
+        self._v1_dynamic_rendered: str | None = None
+        self._v1_refresh_error: BaseException | None = None
+
     def register(self, hooks):
         """Register this hook for provider:request events (fires right before LLM call)."""
+        self._register_instruction_source()
         hooks.register(
             "provider:request",
             self.on_provider_request,
             priority=self.priority,
             name="hooks-status-context",
         )
+
+    def cleanup(self) -> None:
+        """Close the optional v1 source registration when the session ends."""
+        if self._instruction_lease is not None:
+            self._instruction_lease.close()
+            self._instruction_lease = None
+
+    def _register_instruction_source(self) -> None:
+        """Register the v1 snapshot source once when the hook is mounted.
+
+        Missing or older context modules intentionally leave the existing hook
+        and factory behavior untouched. A source registration is never delayed
+        until a provider request because instruction assembly begins before
+        request hooks are allowed to inject legacy content.
+        """
+        getter = getattr(self.coordinator, "get_capability", None)
+        if not callable(getter):
+            return
+        try:
+            assembly = getter("context.instructions.v1")
+        except Exception as exc:
+            logger.debug("Could not discover instruction assembly capability: %s", exc)
+            return
+        if assembly is None:
+            return
+        register = getattr(assembly, "register", None)
+        if not callable(register):
+            logger.warning(
+                "Ignoring malformed context.instructions.v1 capability without register()"
+            )
+            return
+        try:
+            self._instruction_lease = register(
+                "hooks-status-context", self._instruction_snapshot
+            )
+        except Exception as exc:
+            logger.warning("Could not register status-context instruction source: %s", exc)
+
+    def _instruction_snapshot(self, _scope: dict[str, Any]) -> list[dict[str, str]]:
+        """Return detached v1 render records without I/O or mutable objects."""
+        if self._v1_refresh_error is not None:
+            raise RuntimeError("status-context v1 refresh failed") from self._v1_refresh_error
+        if self._v1_stable_rendered is None or self._v1_dynamic_rendered is None:
+            raise RuntimeError(
+                "status-context v1 snapshot requested before provider refresh"
+            )
+        return [
+            {
+                "key": "environment",
+                "content": self._v1_stable_rendered,
+                "placement": "head",
+            },
+            {
+                "key": "current-status",
+                "content": self._v1_dynamic_rendered,
+                "placement": "before_human",
+            },
+        ]
 
     async def on_provider_request(self, event: str, data: dict[str, Any]) -> HookResult:
         """
@@ -278,6 +341,10 @@ class StatusContextHook:
         Returns:
             HookResult with context injection
         """
+        if self._instruction_lease is not None and self._instruction_lease.route == "v1":
+            self._refresh_v1_render_state()
+            return HookResult(action="continue")
+
         if self.placement == "prefix":
             if await self._ensure_prefix_placement():
                 return HookResult(
@@ -309,6 +376,51 @@ class StatusContextHook:
             context_injection_role="user",  # User role more visible than system
             ephemeral=True,  # Temporary injection, not stored in context
             suppress_output=True,  # Don't show verbose status to user
+        )
+
+    def _refresh_v1_render_state(self) -> None:
+        """Measure the current v1 state immediately before one provider call.
+
+        The stable environment block is rendered once and never contains git
+        data. The mutable block is replaced on every request, never reused
+        after a failed refresh, and is positioned by instruction assembly just
+        before the current human input.
+        """
+        self._v1_dynamic_rendered = None
+        self._v1_refresh_error = None
+        try:
+            static_env = self._get_static_env()
+            if self._v1_stable_rendered is None:
+                self._v1_stable_rendered = self._render_v1_stable_block(static_env)
+            self._v1_dynamic_rendered = self._render_v1_dynamic_block(static_env)
+        except BaseException as exc:
+            self._v1_refresh_error = exc
+            raise
+
+    def _render_v1_stable_block(self, static_env: dict[str, Any]) -> str:
+        """Render stable environment/session facts for the v1 conversation head."""
+        env_block = self._format_env_block(static_env, "", include_date=False)
+        behavioral_note = (
+            "\n\nThis context is for your reference only. DO NOT mention this status "
+            "information to the user unless directly relevant to their question. "
+            "Process silently and continue your work."
+        )
+        return (
+            f'<system-reminder source="hooks-status-context">\n'
+            f"{env_block}{behavioral_note}\n</system-reminder>"
+        )
+
+    def _render_v1_dynamic_block(self, static_env: dict[str, Any]) -> str:
+        """Render the fresh date and git measurements for one v1 request."""
+        parts = [f"Today's date: {self._current_date_str()}"]
+        if self.include_git and static_env.get("is_git_repo"):
+            git_details = self._gather_current_git_context()
+            if git_details:
+                parts.append(git_details)
+        content = "\n\n".join(parts)
+        return (
+            f'<system-reminder source="hooks-status-context">\n'
+            f"{content}\n</system-reminder>"
         )
 
     def _render_full_block(self) -> str:
@@ -443,6 +555,13 @@ class StatusContextHook:
 
         async def _status_prefixed_factory() -> str:
             base = await base_factory()
+            if (
+                self._instruction_lease is not None
+                and self._instruction_lease.route == "v1"
+            ):
+                # The v1 assembly owns this hook's records. Preserve every
+                # other factory contribution exactly as the base rendered it.
+                return base
             block = self._render_prefix_block()
             return f"{base}\n\n{block}" if block else base
 
@@ -556,7 +675,7 @@ class StatusContextHook:
     def _current_date_str(self) -> str:
         """Return the current date, freshly computed on every call.
 
-        Deliberately NOT cached, unlike the static env facts and git details above:
+        Deliberately NOT cached, unlike static environment facts and legacy git details:
         "today's date" is a genuinely live fact that can roll over mid-session, and
         reporting a cached-and-stale date would violate the no-silent-staleness rule.
         Instead the granularity is coarsened (see include_datetime, default False):
@@ -639,13 +758,22 @@ class StatusContextHook:
             self._git_details_computed = True
         return self._cached_git_details
 
-    def _gather_git_context(self) -> str | None:
-        """Gather current git repository context (assumes already detected as git repo)."""
+    def _gather_current_git_context(self) -> str | None:
+        """Gather git measurements for the active v1 provider request."""
+        return self._gather_git_context(snapshot=False)
+
+    def _gather_git_context(self, *, snapshot: bool = True) -> str | None:
+        """Gather git repository context (assumes it was detected as a git repo)."""
         try:
-            parts = [
-                "gitStatus: This is the git status at the start of the conversation. "
-                "Note that this status is a snapshot in time, and will not update during the conversation."
-            ]
+            if snapshot:
+                parts = [
+                    "gitStatus: This is the git status at the start of the conversation. "
+                    "Note that this status is a snapshot in time, and will not update during the conversation."
+                ]
+            else:
+                parts = [
+                    "gitStatus: This is the current git status for this provider request."
+                ]
 
             # Current branch
             if self.git_include_branch:
@@ -665,7 +793,7 @@ class StatusContextHook:
 
             # Working directory status
             if self.git_include_status:
-                status = self._gather_git_status()
+                status = self._gather_git_status(require_current=not snapshot)
                 if status:
                     parts.append(f"\nStatus:\n{status}")
 
@@ -680,6 +808,10 @@ class StatusContextHook:
             return "\n".join(parts) if len(parts) > 1 else None
 
         except Exception as e:
+            if not snapshot:
+                # V1's live source must fail closed rather than presenting a
+                # previous request's git state as current.
+                raise
             logger.warning(f"Failed to gather git context: {e}")
             return None
 
@@ -737,7 +869,7 @@ class StatusContextHook:
         # Everything else is tier 3 (show)
         return ("tier3", filepath, status_code)
 
-    def _gather_git_status(self) -> str | None:
+    def _gather_git_status(self, *, require_current: bool = False) -> str | None:
         """
         Get git status with tier-based path filtering.
 
@@ -750,6 +882,8 @@ class StatusContextHook:
             Formatted git status output with tier-based filtering applied
         """
         raw_status = self._run_git(["status", "--short"])
+        if raw_status is None and require_current:
+            raise RuntimeError("could not refresh git status for the active request")
         if not raw_status:
             return "Working directory clean"
 

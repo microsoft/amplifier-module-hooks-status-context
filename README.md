@@ -238,26 +238,23 @@ Note: Git status only shown when in a git repository and `include_git: true`. Da
 
 ## Caching and Snapshot Semantics
 
-This hook is injected `ephemeral=True` on every `provider:request` -- a fresh copy is
-appended to every single LLM call, never stored in the persisted conversation. Two
-pieces of this injected text are computed **once per session** and reused for every
-subsequent request, rather than recomputed every turn:
+When the optional `context.instructions.v1` capability is available, the hook
+registers once during mount. The instruction assembly places stable environment and
+session facts at the conversation head. On **every** `provider:request`, the hook
+refreshes the date and git branch/status/recent-commit block; the assembly places that
+current state immediately before the human input. Snapshot callbacks only return
+already-rendered records, so measurement I/O remains on the ordinary hook event loop.
 
-- **Git status, branch, and recent commits** -- the injected text already tells the
-  agent this is "a snapshot in time" that "will not update during the conversation."
-  This is now literally true: `git status`/`git log`/`git branch` run once, on the
-  first `provider:request` of the session, and the result is cached for the rest of
-  the session's lifetime. If the repo changes later in the conversation (the agent
-  edits files, switches branches, commits), the injected block will **not** reflect
-  that -- by design, matching what the text already promises.
-- **Working directory, platform, OS version, git-repo detection, and session
-  identity** -- these cannot change during a session, so they're also computed once.
+The v1 head is byte-stable and deliberately excludes git state. If a v1 refresh fails,
+the request fails rather than reusing a stale status block. A non-git directory simply
+omits git details.
 
-**Only the date** is recomputed live on every request (it is never cached, so it can
-never go stale), but by default it renders at calendar-day resolution rather than
-including time-of-day. Setting `include_datetime: true` opts into second-resolution
-timestamps, which -- because that field is *not* cached -- means the injected text
-differs on nearly every single turn.
+Older contexts retain the existing legacy behavior: the static prefix/fallback
+injection and cached, start-of-session git snapshot remain unchanged. In either route,
+working directory, platform, OS version, git-repo detection, and session identity are
+computed once per hook instance. The date is always rendered live; by default it has
+calendar-day resolution, while `include_datetime: true` opts into second-resolution
+timestamps.
 
 Why this matters: measured on real Gemini API traffic, a per-request mutating tail
 (gratuitously different content appended to an otherwise-stable prompt) cost 17-20
