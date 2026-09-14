@@ -244,6 +244,8 @@ session facts at the conversation head. On **every** `provider:request`, the hoo
 refreshes the date and git branch/status/recent-commit block; the assembly places that
 current state immediately before the human input. Snapshot callbacks only return
 already-rendered records, so measurement I/O remains on the ordinary hook event loop.
+The stable head record is authoritative; the changing date and git-status
+record is advisory.
 
 The v1 head is byte-stable and deliberately excludes git state. If a v1 refresh fails,
 the request fails rather than reusing a stale status block. A non-git directory simply

@@ -38,7 +38,7 @@ _STATUS_MARKER = '<system-reminder source="hooks-status-context">'
 
 
 def _run_async(coro):
-    return asyncio.get_event_loop().run_until_complete(coro)
+    return asyncio.run(coro)
 
 
 class FakeContext:

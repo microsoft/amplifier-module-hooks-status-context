@@ -4,12 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import importlib
+import os
+import sys
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 from amplifier_module_hooks_status_context import StatusContextHook
+
+
+def _load_context_simple():
+    """Load the real context seam only when the DTU explicitly provides it."""
+    source = os.environ.get("AMPLIFIER_CONTEXT_SIMPLE_TEST_SOURCE")
+    if not source:
+        pytest.skip("AMPLIFIER_CONTEXT_SIMPLE_TEST_SOURCE is not configured")
+    sys.path.insert(0, source)
+    try:
+        context_module = importlib.import_module("amplifier_module_context_simple")
+        instructions = importlib.import_module(
+            "amplifier_module_context_simple.instructions"
+        )
+    finally:
+        sys.path.remove(source)
+    return context_module.SimpleContextManager, instructions.InstructionAssembly
 
 
 def _run_async(coro):
@@ -73,6 +92,10 @@ class FakeCoordinator:
     def get(self, name: str) -> Any:
         return self._context if name == "context" else None
 
+    async def process_hook_result(self, result: Any, **_kwargs: Any) -> Any:
+        """Identity admission matching the minimal real-context contract."""
+        return result
+
 
 def _snapshot(assembly: FakeAssembly) -> list[dict[str, str]]:
     _, callback = assembly.calls[0]
@@ -130,7 +153,8 @@ def test_v1_registers_before_requests_and_refreshes_three_request_snapshots():
     assert [result.action for result in results] == ["continue", "continue", "continue"]
     assert all(result.context_injection is None for result in results)
     assert [item["placement"] for item in snapshots[0]] == ["head", "before_human"]
-    assert all(set(item) == {"key", "content", "placement"} for item in snapshots[0])
+    assert snapshots[0][0]["authority"] == "authoritative"
+    assert snapshots[0][1]["authority"] == "advisory"
 
     stable_heads = [snapshot[0]["content"] for snapshot in snapshots]
     assert stable_heads[0] == stable_heads[1] == stable_heads[2]
@@ -229,3 +253,53 @@ def test_v1_cleanup_closes_only_its_registration_and_instances_do_not_share_stat
     assert second.lease.closed is False
     assert hook_a._instruction_lease is None
     assert hook_b._instruction_lease is second.lease
+
+
+@pytest.mark.asyncio
+async def test_real_context_emits_authoritative_head_and_advisory_dynamic_record() -> None:
+    """The real assembly retains status authority through a v1-capable provider."""
+    SimpleContextManager, InstructionAssembly = _load_context_simple()
+
+    class V1Provider:
+        instruction_layout_version = 1
+        instruction_layout_authority_v1 = True
+
+    coordinator = FakeCoordinator(None)
+    context = SimpleContextManager(compaction_notice_enabled=False)
+    assembly = InstructionAssembly(context, coordinator, session_id="status-real")
+    context._instruction_assembly = assembly
+    coordinator._assembly = assembly
+    hook = StatusContextHook(
+        coordinator, {"working_dir": ".", "include_git": False}
+    )
+    hook.register(FakeHooks())
+
+    with assembly.input_scope("human", "human-1"):
+        await context.add_message({"role": "user", "content": "current task"})
+    anchor = context.messages[-1]["metadata"]["amplifier:input"]
+    async with assembly.turn("turn-1", anchor):
+        async with assembly.request(
+            {
+                "turn_id": "turn-1",
+                "request_id": "request-1",
+                "llm_step_id": "step-1",
+                "input_anchor": anchor,
+                "tail_anchor": None,
+                "completed_batches": [],
+            },
+            V1Provider(),
+        ):
+            assert (
+                await hook.on_provider_request("provider:request", {})
+            ).action == "continue"
+            rendered = await context.get_messages_for_request()
+
+    status_records = [
+        message["metadata"]["amplifier:instruction"]
+        for message in rendered
+        if "hooks-status-context" in message.get("content", "")
+    ]
+    assert [(record["placement"], record["authority"]) for record in status_records] == [
+        ("head", "authoritative"),
+        ("before_human", "advisory"),
+    ]

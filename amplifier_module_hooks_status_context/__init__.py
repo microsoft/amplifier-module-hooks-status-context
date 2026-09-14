@@ -314,11 +314,13 @@ class StatusContextHook:
                 "key": "environment",
                 "content": self._v1_stable_rendered,
                 "placement": "head",
+                "authority": "authoritative",
             },
             {
                 "key": "current-status",
                 "content": self._v1_dynamic_rendered,
                 "placement": "before_human",
+                "authority": "advisory",
             },
         ]
 

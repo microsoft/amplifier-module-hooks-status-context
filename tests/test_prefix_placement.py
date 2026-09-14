@@ -29,7 +29,7 @@ from amplifier_module_hooks_status_context import StatusContextHook
 
 
 def _run_async(coro):
-    return asyncio.get_event_loop().run_until_complete(coro)
+    return asyncio.run(coro)
 
 
 class FakeContext:
